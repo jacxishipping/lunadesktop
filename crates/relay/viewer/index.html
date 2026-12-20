@@ -539,13 +539,13 @@
     }
   });
   pauseBtn.addEventListener('click', function () {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'relay.pause' }));
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'relay.pause', token: token }));
   });
   resumeBtn.addEventListener('click', function () {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'relay.resume' }));
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'relay.resume', token: token }));
   });
   stopBtn.addEventListener('click', function () {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'relay.stop' }));
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ command: 'relay.stop', token: token }));
   });
 
   connect();

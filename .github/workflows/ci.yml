@@ -11,19 +11,37 @@ jobs:
   test-linux:
     name: Test (Linux)
     runs-on: ubuntu-latest
+    env:
+      LUNA_REQUIRE_LIVE_RELAY_TESTS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xvfb libxtst6 libx11-6 libx11-dev libxtst-dev
+          sudo apt-get install -y ffmpeg xvfb xfce4 xfce4-terminal dbus-x11 libxtst6 libx11-6 libx11-dev libxtst-dev
+      - name: Start and verify the live relay desktop
+        run: |
+          bash scripts/test-desktop.sh start
+          test -S /tmp/.X11-unix/X0
+          pgrep -x xfce4-session >/dev/null || pgrep -x xfwm4 >/dev/null
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      - name: Build the binary for SDK integration tests
+        run: cargo build -p luna-desktop --bin luna-desktop
+      - name: Python SDK tests
+        run: python3 -m unittest discover -s sdks/python/tests -v
+      - name: TypeScript SDK tests
+        working-directory: sdks/typescript
+        run: npm ci && npm test
+      - name: Stop the live relay desktop
+        if: always()
+        run: bash scripts/test-desktop.sh stop
 
   build-windows:
     name: Build (Windows, cross-compiled)
@@ -57,6 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -81,18 +100,28 @@ jobs:
       - name: Package Linux zip
         run: |
           mkdir -p pkg/luna-desktop-${{ github.ref_name }}-linux-x86_64
-          cp target/release/luna-desktop target/release/luna-desktop-daemon target/release-ffi/libluna_desktop_ffi.so README.md pkg/luna-desktop-${{ github.ref_name }}-linux-x86_64/
-          (cd pkg/luna-desktop-${{ github.ref_name }}-linux-x86_64 && sha256sum luna-desktop luna-desktop-daemon libluna_desktop_ffi.so README.md > checksums.txt)
+          cp target/release/luna-desktop target/release/luna-desktop-daemon target/release-ffi/libluna_desktop_ffi.so README.md LICENSE pkg/luna-desktop-${{ github.ref_name }}-linux-x86_64/
+          (cd pkg/luna-desktop-${{ github.ref_name }}-linux-x86_64 && sha256sum luna-desktop luna-desktop-daemon libluna_desktop_ffi.so README.md LICENSE > checksums.txt)
           (cd pkg && zip -qr ../luna-desktop-${{ github.ref_name }}-linux-x86_64.zip luna-desktop-${{ github.ref_name }}-linux-x86_64)
       - name: Package Windows zip
         run: |
           mkdir -p pkg/luna-desktop-${{ github.ref_name }}-windows-x86_64
-          cp target/x86_64-pc-windows-gnu/release/luna-desktop.exe target/x86_64-pc-windows-gnu/release/luna-desktop-daemon.exe target/x86_64-pc-windows-gnu/release-ffi/luna_desktop_ffi.dll ffmpeg-win/ffmpeg.exe ffmpeg-win/ffprobe.exe README.md pkg/luna-desktop-${{ github.ref_name }}-windows-x86_64/
+          cp target/x86_64-pc-windows-gnu/release/luna-desktop.exe target/x86_64-pc-windows-gnu/release/luna-desktop-daemon.exe target/x86_64-pc-windows-gnu/release-ffi/luna_desktop_ffi.dll ffmpeg-win/ffmpeg.exe ffmpeg-win/ffprobe.exe README.md LICENSE pkg/luna-desktop-${{ github.ref_name }}-windows-x86_64/
           (cd pkg/luna-desktop-${{ github.ref_name }}-windows-x86_64 && sha256sum * > checksums.txt)
           (cd pkg && zip -qr ../luna-desktop-${{ github.ref_name }}-windows-x86_64.zip luna-desktop-${{ github.ref_name }}-windows-x86_64)
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.4
+      - name: Sign release archives with keyless Sigstore bundles
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          cosign sign-blob --yes --bundle "luna-desktop-${{ github.ref_name }}-linux-x86_64.zip.sigstore.json" "luna-desktop-${{ github.ref_name }}-linux-x86_64.zip"
+          cosign sign-blob --yes --bundle "luna-desktop-${{ github.ref_name }}-windows-x86_64.zip.sigstore.json" "luna-desktop-${{ github.ref_name }}-windows-x86_64.zip"
       - name: Upload to GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             luna-desktop-${{ github.ref_name }}-linux-x86_64.zip
+            luna-desktop-${{ github.ref_name }}-linux-x86_64.zip.sigstore.json
             luna-desktop-${{ github.ref_name }}-windows-x86_64.zip
+            luna-desktop-${{ github.ref_name }}-windows-x86_64.zip.sigstore.json

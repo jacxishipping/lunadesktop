@@ -25,16 +25,19 @@ struct McpV2 {
 
 impl McpV2 {
     fn spawn(home: &std::path::Path) -> McpV2 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-            .env("LUNA_DESKTOP_HOME", home)
-            .env("LUNA_DESKTOP_MOCK", "1")
-            .env_remove("DBUS_SESSION_BUS_ADDRESS")
-            .arg("mcp")
-            .arg("--v2")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn mcp --v2");
+        let mut child = Command::new(
+            std::env::var("CARGO_BIN_EXE_luna-desktop")
+                .expect("Cargo exposes the binary path at integration-test runtime"),
+        )
+        .env("LUNA_DESKTOP_HOME", home)
+        .env("LUNA_DESKTOP_MOCK", "1")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .arg("mcp")
+        .arg("--v2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp --v2");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = child.stdout.take().expect("stdout");
         McpV2 {
@@ -91,13 +94,16 @@ impl McpV2 {
 
 /// One-shot CLI run (for the snapshot ref used by the wait test).
 fn run(home: &std::path::Path, args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", home)
-        .env("LUNA_DESKTOP_MOCK", "1")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .args(args)
-        .output()
-        .expect("run luna-desktop");
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", home)
+    .env("LUNA_DESKTOP_MOCK", "1")
+    .env_remove("DBUS_SESSION_BUS_ADDRESS")
+    .args(args)
+    .output()
+    .expect("run luna-desktop");
     serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())
         .expect("CLI output is a JSON envelope")
 }

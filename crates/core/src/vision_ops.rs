@@ -70,19 +70,61 @@ fn proof_for(elements: &[VisionElement], target: &VisionElement) -> CaptureProof
     }
 }
 
+/// Find the uniquely containing window for a grounded screen rectangle.
+/// Missing/invalid geometry and overlapping candidate windows are
+/// deliberately unproven; callers must not guess based on list order.
+fn unique_window_for_element<'a>(
+    element: &VisionElement,
+    windows: &'a [Window],
+) -> Option<&'a Window> {
+    let bounds = &element.bounds;
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return None;
+    }
+    let right = bounds.x.checked_add(bounds.width)?;
+    let bottom = bounds.y.checked_add(bounds.height)?;
+    let mut containing = windows.iter().filter(|window| {
+        let w = &window.bounds;
+        if window.id.is_empty() || w.width <= 0 || w.height <= 0 {
+            return false;
+        }
+        let Some(w_right) = w.x.checked_add(w.width) else {
+            return false;
+        };
+        let Some(w_bottom) = w.y.checked_add(w.height) else {
+            return false;
+        };
+        bounds.x >= w.x && bounds.y >= w.y && right <= w_right && bottom <= w_bottom
+    });
+    let owner = containing.next()?;
+    if containing.next().is_some() {
+        None
+    } else {
+        Some(owner)
+    }
+}
+
 /// Build saved vision refs for grounded elements in a snapshot.
+/// A ref is actionable only when its screen bounds fit exactly one
+/// captured window and its label is unique in the grounding.
 pub fn vision_refs(
     snapshot_id: &str,
     elements: &[VisionElement],
-    window: &Window,
+    windows: &[Window],
 ) -> Vec<SavedRef> {
     elements
         .iter()
         .enumerate()
         .map(|(index, element)| {
             let number = index as u64 + 1;
-            let proof = proof_for(elements, element);
-            let mut saved = SavedRef::from_vision(snapshot_id, number, element, window, proof);
+            let owner = unique_window_for_element(element, windows);
+            let proof = if owner.is_some() {
+                proof_for(elements, element)
+            } else {
+                CaptureProof::Unproven
+            };
+            let window = owner.cloned().unwrap_or_default();
+            let mut saved = SavedRef::from_vision(snapshot_id, number, element, &window, proof);
             saved.app = window.app.clone();
             saved
         })
@@ -105,6 +147,16 @@ pub fn vision_elements_json(
             "bounds": element.bounds,
             "confidence": element.confidence,
             "region": element.region,
+            "window": if saved_ref.window_title.is_empty() {
+                Value::Null
+            } else {
+                Value::String(saved_ref.window_title.clone())
+            },
+            "window_id": if saved_ref.window_id.is_empty() {
+                Value::Null
+            } else {
+                Value::String(saved_ref.window_id.clone())
+            },
             "source": "vision",
             "adapter": element.source,
             "proof": match saved_ref.proof {
@@ -124,6 +176,17 @@ pub fn resolve_vision_ref(
     ctx: &Context<'_>,
     saved: &SavedRef,
 ) -> Result<(VisionElement, Vec<VisionElement>), LunaError> {
+    if saved.proof == CaptureProof::Unproven {
+        return Err(LunaError::new(
+            ErrorCode::StaleRef,
+            format!(
+                "vision ref {} was captured without a uniquely proven owning window",
+                saved.render()
+            ),
+            Disposition::not_delivered_unsafe(),
+        )
+        .with_suggestion("Re-snapshot with --vision after the window bounds are available."));
+    }
     if saved.proof == CaptureProof::Twins {
         return Err(LunaError::new(
             ErrorCode::AmbiguousTarget,
@@ -149,6 +212,7 @@ pub fn resolve_vision_ref(
         source: "vision".to_string(),
     };
     let (elements, _) = ground_elements(ctx)?;
+    let snapshot = ctx.adapter.observe_tree(None)?;
     let count = luna_desktop_vision::count_vision_matches(&elements, &target);
     match count {
         0 => Err(LunaError::new(
@@ -166,6 +230,32 @@ pub fn resolve_vision_ref(
                 .into_iter()
                 .find(|el| el.matches_identity(&target))
                 .ok_or_else(|| LunaError::closed(ErrorCode::StaleRef, "vision element is gone"))?;
+            let owner = unique_window_for_element(&found, &snapshot.windows).ok_or_else(|| {
+                LunaError::new(
+                    ErrorCode::StaleRef,
+                    format!(
+                        "vision ref {} no longer has one identifiable owning window",
+                        saved.render()
+                    ),
+                    Disposition::not_delivered_unsafe(),
+                )
+                .with_suggestion("Re-snapshot with --vision after the window bounds are stable.")
+                .with_details(json!({"reason": "window_ownership_unproven", "retryable": false}))
+            })?;
+            if owner.id != saved.window_id || owner.pid != saved.pid {
+                return Err(LunaError::new(
+                    ErrorCode::StaleRef,
+                    format!(
+                        "vision ref {} now belongs to a different window",
+                        saved.render()
+                    ),
+                    Disposition::not_delivered_unsafe(),
+                )
+                .with_suggestion(
+                    "Re-snapshot with --vision and use the ref for the current window.",
+                )
+                .with_details(json!({"reason": "window_identity_changed", "retryable": false})));
+            }
             Ok((found.clone(), vec![found]))
         }
         n => Err(LunaError::new(
@@ -258,29 +348,37 @@ pub fn find_tree_match(
     element: &VisionElement,
 ) -> Option<(SavedRef, Element, Window)> {
     let snapshot = ctx.adapter.observe_tree(None).ok()?;
-    for window in &snapshot.windows {
-        let mut flat = Vec::new();
-        window.root.flatten(50, &mut flat);
-        for live in flat {
-            if live.name != element.text {
-                continue;
-            }
-            let overlaps = live.bounds.x == element.bounds.x && live.bounds.y == element.bounds.y
-                || (live.bounds.width > 0
-                    && element.bounds.width > 0
-                    && live.bounds.x < element.bounds.x + element.bounds.width
-                    && element.bounds.x < live.bounds.x + live.bounds.width
-                    && live.bounds.y < element.bounds.y + element.bounds.height
-                    && element.bounds.y < live.bounds.y + live.bounds.height);
-            if !overlaps {
-                continue;
-            }
-            let saved =
-                SavedRef::from_element("vision-tree", 0, &live, window, CaptureProof::Unique);
-            return Some((saved, live, window.clone()));
+    let window = unique_window_for_element(element, &snapshot.windows)?;
+    let element_right = element.bounds.x.checked_add(element.bounds.width)?;
+    let element_bottom = element.bounds.y.checked_add(element.bounds.height)?;
+    let mut flat = Vec::new();
+    window.root.flatten(50, &mut flat);
+    let mut matched = None;
+    for live in flat {
+        if live.name != element.text || live.bounds.width <= 0 || live.bounds.height <= 0 {
+            continue;
         }
+        let Some(live_right) = live.bounds.x.checked_add(live.bounds.width) else {
+            continue;
+        };
+        let Some(live_bottom) = live.bounds.y.checked_add(live.bounds.height) else {
+            continue;
+        };
+        let overlaps = live.bounds.x < element_right
+            && element.bounds.x < live_right
+            && live.bounds.y < element_bottom
+            && element.bounds.y < live_bottom;
+        if !overlaps {
+            continue;
+        }
+        if matched.is_some() {
+            return None;
+        }
+        matched = Some(live);
     }
-    None
+    let live = matched?;
+    let saved = SavedRef::from_element("vision-tree", 0, &live, window, CaptureProof::Unique);
+    Some((saved, live, window.clone()))
 }
 
 /// Verify a vision action after it ran: poll the backing tree
@@ -460,5 +558,88 @@ mod tests {
                 .kind
                 == crate::refs::RefKind::Tree
         );
+    }
+
+    #[test]
+    fn vision_refs_require_unique_window_containment() {
+        let element = VisionElement {
+            text: "Submit".to_string(),
+            role: "button".to_string(),
+            bounds: luna_desktop_vision::VisionBounds {
+                x: 110,
+                y: 20,
+                width: 10,
+                height: 10,
+            },
+            confidence: 0.95,
+            region: String::new(),
+            source: "fixture".to_string(),
+        };
+        let left = Window {
+            id: "left".to_string(),
+            bounds: crate::snapshot::Bounds {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            ..Default::default()
+        };
+        let right = Window {
+            id: "right".to_string(),
+            title: "Right window".to_string(),
+            app: "App".to_string(),
+            bounds: crate::snapshot::Bounds {
+                x: 100,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            ..Default::default()
+        };
+        let uniquely_owned = vision_refs(
+            "s1",
+            std::slice::from_ref(&element),
+            &[left.clone(), right.clone()],
+        );
+        assert_eq!(uniquely_owned[0].window_id, "right");
+        assert_eq!(uniquely_owned[0].window_title, "Right window");
+        assert_eq!(uniquely_owned[0].proof, CaptureProof::Unique);
+
+        let unidentified = Window {
+            id: String::new(),
+            ..right.clone()
+        };
+        let unproven = vision_refs("s1", std::slice::from_ref(&element), &[unidentified]);
+        assert_eq!(unproven[0].proof, CaptureProof::Unproven);
+
+        let overlapping = Window {
+            id: "overlap".to_string(),
+            bounds: crate::snapshot::Bounds {
+                x: 105,
+                y: 0,
+                width: 50,
+                height: 100,
+            },
+            ..Default::default()
+        };
+        let unproven = vision_refs(
+            "s1",
+            std::slice::from_ref(&element),
+            &[right.clone(), overlapping],
+        );
+        assert_eq!(unproven[0].proof, CaptureProof::Unproven);
+        assert!(unproven[0].window_id.is_empty());
+        assert!(unproven[0].window_title.is_empty());
+
+        let adapter = MockAdapter::new_with_root(&std::env::temp_dir());
+        let root =
+            std::env::temp_dir().join(format!("luna-vision-unproven-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let ctx = ctx_for(&adapter, &root);
+        let err =
+            resolve_vision_ref(&ctx, &unproven[0]).expect_err("unproven ref must not resolve");
+        assert_eq!(err.code, ErrorCode::StaleRef);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

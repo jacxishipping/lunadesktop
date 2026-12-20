@@ -1,24 +1,15 @@
 //! Windows adapter (Phase 2, E2 parity; R4 relay capture).
 //!
-//! UI Automation for observation, SendInput for input, and
-//! GraphicsCapture with a D3D11 + GDI fallback for capture. Refs
-//! resolve strictly through retained element tokens (see
-//! `tokens.rs`) — the gap the original had on Windows. All seven
-//! `ActionOps` methods are implemented (7/7): each resolves the
-//! saved ref through its token, then dispatches through the UIA
-//! backend.
+//! Fail-closed Windows adapter scaffold. Refs can be associated with
+//! retained tokens (see `tokens.rs`), but that token bookkeeping is
+//! not a working observation or action backend: UIA dispatch always
+//! returns `PLATFORM_NOT_SUPPORTED`, and `InputOps` is empty.
 //!
-//! R4: screen capture for Luna Relay is implemented in
-//! `capture.rs` — WinRT GraphicsCapture (primary monitor or one
-//! HWND) with a Direct3D11 frame pool, frames read back to CPU
-//! BGRA and encoded by ffmpeg + libx264, with DXGI duplication
-//! (`ddagrab`) and GDI (`gdigrab`) ffmpeg fallbacks. No Windows
-//! live rig exists in this environment, so this crate compiles
-//! on Linux behind `cfg` gates and the capture / UIA dispatch
-//! paths fail closed here ("not available on this host").
-//! Windows behaviour is NOT faked and NOT verified live here;
-//! the token store, the capture argument builders, and the
-//! backend selection are unit-tested on Linux.
+//! R4: Windows relay-capture source is present, but it has not been
+//! verified by a Windows build or runtime capture in this environment.
+//! Windows behavior is not live-verified here. Token bookkeeping and
+//! some source-level capture helpers have Linux-side tests; those do
+//! not prove Windows capture works.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![allow(clippy::result_large_err)]
@@ -48,19 +39,20 @@ impl WindowsAdapter {
         }
     }
 
-    /// Status: not available on this host (Linux build), with the
-    /// honest capability report.
+    /// Status: Windows operations are unavailable in this build, with
+    /// the current evidence-based capability report.
     pub fn status() -> serde_json::Value {
         serde_json::json!({
             "platform": "windows",
             "available": false,
             "detail": "Windows adapter is a fail-closed scaffold in this build; no Windows live rig exists in this environment.",
-            "observation": "ui-automation",
-            "input": "send-input",
-            "capture": "graphics-capture (winrt d3d11, primary) / dxgi-duplication (ffmpeg ddagrab) / gdi (ffmpeg gdigrab)",
-            "relay_capture": "implemented — untested-live (R4: WinRT GraphicsCapture + D3D11 frame pool, ffmpeg libx264 fMP4; compiles for x86_64-pc-windows-gnu, never run on a real Windows desktop here)",
-            "relay_serving": "same WSS host, pairing, links, policy choke point and audit log as Linux (R4); the cross-machine live test with Tillie's Windows device is NOT DONE",
-            "action_ops_coverage": "7/7",
+            "observation": "retained-token resolution only; no UIA tree implementation",
+            "input": "unsupported (InputOps is empty)",
+            "capture": "relay capture source is present but unverified/untested on Windows",
+            "relay_capture": "source present; Windows build, runtime, and live capture unverified (R4)",
+            "relay_serving": "platform-neutral relay-serving source is present; Windows host startup/integration is unverified here; cross-machine live test NOT DONE",
+            "action_ops_coverage": "0/7 (all UIA dispatch returns PLATFORM_NOT_SUPPORTED)",
+            "input_ops_coverage": "0/8",
             "retained_tokens": true,
             "permission_guide": permission_guide(),
         })
@@ -75,17 +67,15 @@ impl WindowsAdapter {
         store.resolve(saved)
     }
 
-    /// UIA dispatch for one semantic action. On a Windows host this
-    /// calls the UIA provider through the retained token; in this
-    /// Linux build the backend is not linked, so it fails closed.
+    /// UIA dispatch for one semantic action. The backend is not linked
+    /// in this build, including on Windows, so dispatch always fails closed.
     fn uia_dispatch(&self, _token: &tokens::RetainedToken, _action: &str) -> Result<(), LunaError> {
         Err(uia_unavailable())
     }
 }
 
-/// UIA dispatch is unavailable in this build: on Windows the
-/// `windows` crate bindings are not vendored, so the backend is not
-/// linked; on other hosts there is no UIA at all.
+/// UIA dispatch is unavailable in this build: the `windows` crate
+/// bindings are not vendored, so the backend is not linked.
 #[cfg(target_os = "windows")]
 fn uia_unavailable() -> LunaError {
     LunaError::platform_not_supported(
@@ -93,9 +83,7 @@ fn uia_unavailable() -> LunaError {
     )
 }
 
-/// UIA dispatch is unavailable in this build: on Windows the
-/// `windows` crate bindings are not vendored, so the backend is not
-/// linked; on other hosts there is no UIA at all.
+/// UIA dispatch is unavailable on non-Windows hosts.
 #[cfg(not(target_os = "windows"))]
 fn uia_unavailable() -> LunaError {
     LunaError::platform_not_supported(
@@ -197,5 +185,50 @@ impl SystemOps for WindowsAdapter {
         Err(LunaError::platform_not_supported(
             "cursor overlay is not available on this host (not Windows)",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uia_dispatch_fails_closed_even_with_a_retained_token() {
+        let adapter = WindowsAdapter::new();
+        let token = tokens::RetainedToken {
+            token: "uia:test".to_string(),
+            native_id: "native:test".to_string(),
+            pid: 1,
+            process_token: "pid-1".to_string(),
+            role: "button".to_string(),
+            name: "Submit".to_string(),
+            description: String::new(),
+            created_at_ms: 0,
+            last_used_ms: 0,
+        };
+        let error = adapter
+            .uia_dispatch(&token, "click")
+            .expect_err("dispatch is unavailable");
+        assert_eq!(
+            error.code,
+            luna_desktop_core::error::ErrorCode::PlatformNotSupported
+        );
+    }
+
+    #[test]
+    fn status_does_not_claim_working_actions_or_input() {
+        let status = WindowsAdapter::status();
+        assert_eq!(
+            status.get("action_ops_coverage").and_then(|v| v.as_str()),
+            Some("0/7 (all UIA dispatch returns PLATFORM_NOT_SUPPORTED)")
+        );
+        assert_eq!(
+            status.get("input_ops_coverage").and_then(|v| v.as_str()),
+            Some("0/8")
+        );
+        assert_eq!(
+            status.get("retained_tokens").and_then(|v| v.as_bool()),
+            Some(true)
+        );
     }
 }

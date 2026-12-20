@@ -1,12 +1,13 @@
-//! Parity matrix tests (Phase 2, E2): `docs/PARITY.md` must match
-//! the adapters' reported capabilities — the code table in
-//! `crates/core/src/parity.rs`, the mock adapter (supported), and
-//! the real Linux adapter (denied on this headless VM) — and every
-//! macOS/Windows cell must be honestly marked `untested-here` or
-//! `not-supported`.
+//! Parity tests: docs must match the source matrix, and platform
+//! adapters must not overstate real capabilities. The Linux mock is
+//! exercised as a fixture only; it does not establish Linux support.
 
 use std::process::Command;
 
+use luna_desktop_core::adapter::{ActionOps, InputOps, ObservationOps, SystemOps};
+use luna_desktop_core::error::ErrorCode;
+use luna_desktop_core::refs::{CaptureProof, SavedRef};
+use luna_desktop_core::snapshot::{Element, Window};
 use serde_json::Value;
 
 fn parity_path() -> std::path::PathBuf {
@@ -20,7 +21,10 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(home: &std::path::Path, args: &[&str], mock: bool) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let mut cmd = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    );
     cmd.env("LUNA_DESKTOP_HOME", home);
     if mock {
         cmd.env("LUNA_DESKTOP_MOCK", "1");
@@ -32,6 +36,12 @@ fn run(home: &std::path::Path, args: &[&str], mock: bool) -> (Value, i32) {
     let value: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("CLI output was not a JSON envelope: {stdout}"));
     (value, output.status.code().unwrap_or(-1))
+}
+
+fn saved_ref() -> SavedRef {
+    let element = Element::default();
+    let window = Window::default();
+    SavedRef::from_element("s1", 1, &element, &window, CaptureProof::Unique)
 }
 
 #[test]
@@ -62,34 +72,18 @@ fn matrix_file_matches_code_table() {
             row.group,
             row.linux.status
         );
-        for cell in [row.macos, row.windows] {
-            assert!(
-                cell.status.contains("untested-here") || cell.status == "not-supported",
-                "row '{}' cell '{}' must be marked untested-here or not-supported",
-                row.group,
-                cell.status
-            );
-        }
     }
-    assert!(
-        text.contains("untested-here"),
-        "matrix must explain untested-here"
-    );
-    assert!(
-        text.contains("mock"),
-        "matrix must distinguish the mock adapter"
-    );
-    assert!(
-        text.contains("no D-Bus"),
-        "matrix must name the headless-VM limit"
-    );
+    assert!(text.contains("mock is a test fixture"));
+    assert!(text.contains("D-Bus session bus"));
+    assert!(text.contains("AT-SPI tree access is unimplemented"));
+    assert!(text.contains("UIA dispatch always returns `PLATFORM_NOT_SUPPORTED`"));
 }
 
 #[test]
-fn linux_capabilities_match_matrix_claims() {
+fn linux_real_adapter_fails_closed_while_mock_remains_a_fixture() {
     let home = luna_home("caps");
     let _ = std::fs::remove_dir_all(&home);
-    // Mock adapter: observation works (matrix says "supported (mock)").
+
     let (mock_status, code) = run(&home, &["status"], true);
     assert_eq!(code, 0, "mock status failed: {mock_status}");
     assert_eq!(
@@ -100,16 +94,24 @@ fn linux_capabilities_match_matrix_claims() {
         Some(true)
     );
     let (snap, code) = run(&home, &["snapshot", "--app", "FixtureApp"], true);
-    assert_eq!(code, 0, "mock snapshot failed: {snap}");
-    // Real adapter: denied on this headless VM (matrix says so).
+    assert_eq!(code, 0, "mock fixture snapshot failed: {snap}");
+
     let (real_status, code) = run(&home, &["status"], false);
-    assert_eq!(code, 0, "real status failed: {real_status}");
+    assert_eq!(code, 0, "real status report failed: {real_status}");
     assert_eq!(
         real_status
             .get("data")
             .and_then(|d| d.get("accessibility"))
             .and_then(|v| v.as_str()),
         Some("denied")
+    );
+    assert_eq!(
+        real_status
+            .get("data")
+            .and_then(|d| d.get("supported_surfaces"))
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(0)
     );
     let (real_snap, code) = run(&home, &["snapshot", "--app", "FixtureApp"], false);
     assert_eq!(code, 1, "real snapshot must fail closed: {real_snap}");
@@ -120,30 +122,85 @@ fn linux_capabilities_match_matrix_claims() {
             .and_then(|v| v.as_str()),
         Some("PERM_DENIED")
     );
+
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn wayland_and_macos_windows_reports_are_honest() {
-    // Linux adapter reports the Wayland paths as unavailable and
-    // untested here (unit-tested in the linux crate); the macOS
-    // adapter reports ScreenCaptureKit, never a shell-out.
-    let wayland = luna_desktop_linux::wayland::wayland_capabilities();
-    assert!(wayland.iter().all(|c| !c.available && !c.tested_here));
-    assert!(!luna_desktop_macos::capture::uses_shell_out());
+fn macos_and_windows_capability_reports_match_unsupported_implementations() {
+    let mac = luna_desktop_macos::MacosAdapter::new();
     assert_eq!(
-        luna_desktop_macos::capture::CAPTURE_BACKEND,
-        "screencapturekit"
+        mac.observe_tree(None)
+            .expect_err("macOS tree access is empty")
+            .code,
+        ErrorCode::PlatformNotSupported
+    );
+    assert_eq!(
+        mac.click_element(&saved_ref())
+            .expect_err("macOS actions are empty")
+            .code,
+        ErrorCode::PlatformNotSupported
+    );
+    assert_eq!(
+        mac.press_key("A").expect_err("macOS input is empty").code,
+        ErrorCode::PlatformNotSupported
+    );
+    assert_eq!(
+        mac.screenshot()
+            .expect_err("native ScreenCaptureKit path fails closed")
+            .code,
+        ErrorCode::PlatformNotSupported
+    );
+    let mac_status = luna_desktop_macos::MacosAdapter::status();
+    assert_eq!(
+        mac_status.get("available").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        mac_status
+            .get("capture")
+            .and_then(|v| v.get("available"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    let windows = luna_desktop_windows::WindowsAdapter::new();
+    assert_eq!(
+        windows
+            .press_key("A")
+            .expect_err("Windows InputOps is empty")
+            .code,
+        ErrorCode::PlatformNotSupported
     );
     let win_status = luna_desktop_windows::WindowsAdapter::status();
     assert_eq!(
         win_status
             .get("action_ops_coverage")
             .and_then(|v| v.as_str()),
-        Some("7/7")
+        Some("0/7 (all UIA dispatch returns PLATFORM_NOT_SUPPORTED)")
+    );
+    assert_eq!(
+        win_status
+            .get("input_ops_coverage")
+            .and_then(|v| v.as_str()),
+        Some("0/8")
     );
     assert_eq!(
         win_status.get("retained_tokens").and_then(|v| v.as_bool()),
-        Some(true)
+        Some(true),
+        "retained token bookkeeping is preserved without implying UIA support"
     );
+    assert!(
+        win_status
+            .get("relay_capture")
+            .and_then(|v| v.as_str())
+            .is_some_and(|text| text.contains("unverified/untested") || text.contains("unverified"))
+    );
+}
+
+#[test]
+fn wayland_capabilities_are_unavailable_stubs() {
+    let wayland = luna_desktop_linux::wayland::wayland_capabilities();
+    assert!(wayland.iter().all(|capability| !capability.available));
+    assert!(wayland.iter().all(|capability| !capability.tested_here));
 }

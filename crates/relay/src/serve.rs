@@ -527,14 +527,17 @@ pub fn link_relay(root: &std::path::Path) -> Result<Value, LunaError> {
         }
     };
     let (token, expires_at) = issue_host_link(root)?;
-    // R4: the plain-HTTP viewer URL must use the same host as
-    // the session URL — the LAN IPv4 for a --public session, not
-    // a hard-coded 127.0.0.1 the watcher cannot reach.
+    // Plain HTTP remains available only to loopback sessions.
+    // Public sessions must keep the bearer token on HTTPS.
     let viewer_url_plain = info.viewer_url.replacen("https://", "http://", 1);
     Ok(json!({
         "active": true,
         "viewer_url": format!("{}?token={token}", info.viewer_url),
-        "viewer_url_plain": format!("{viewer_url_plain}?token={token}"),
+        "viewer_url_plain": if info.public {
+            Value::Null
+        } else {
+            Value::String(format!("{viewer_url_plain}?token={token}"))
+        },
         "expires_at": expires_at,
         "link_expiry_secs": link_expiry_secs(root),
         "note": "Watch-only link: the holder can look, pause, and stop — never click or type. It dies at expires_at; renew it while the session is live with `relay link --renew <token>`.",

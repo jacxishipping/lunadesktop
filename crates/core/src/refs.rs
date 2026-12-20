@@ -319,12 +319,7 @@ pub fn resolve_strict(saved: &SavedRef, snapshot: &Snapshot) -> ResolveOutcome {
     if !snapshot.complete {
         return ResolveOutcome::Unknown;
     }
-    let Some(window) = snapshot
-        .windows
-        .iter()
-        .find(|w| w.id == saved.window_id)
-        .or_else(|| snapshot.windows.first())
-    else {
+    let Some(window) = snapshot.windows.iter().find(|w| w.id == saved.window_id) else {
         return ResolveOutcome::Stale;
     };
     if window.pid != saved.pid {
@@ -475,6 +470,28 @@ mod tests {
         assert!(matches!(
             resolve_strict(&saved, &snap4),
             ResolveOutcome::Unknown
+        ));
+    }
+
+    #[test]
+    fn missing_saved_window_does_not_fall_back_to_another_window() {
+        let original = tree();
+        let element = original.root.children[0].clone();
+        let saved = SavedRef::from_element("s1", 1, &element, &original, CaptureProof::Unique);
+        let mut other = original.clone();
+        other.id = "w2".to_string();
+        other.title = "Other window".to_string();
+        let snapshot = Snapshot {
+            snapshot_id: "s2".to_string(),
+            app: "A".to_string(),
+            complete: true,
+            truncated: false,
+            windows: vec![other],
+            captured_at_ms: 0,
+        };
+        assert!(matches!(
+            resolve_strict(&saved, &snapshot),
+            ResolveOutcome::Stale
         ));
     }
 

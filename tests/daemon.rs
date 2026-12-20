@@ -13,7 +13,10 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(home: &std::path::Path, args: &[&str], mock: bool, daemon: bool) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let mut cmd = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    );
     cmd.env("LUNA_DESKTOP_HOME", home);
     if mock {
         cmd.env("LUNA_DESKTOP_MOCK", "1");

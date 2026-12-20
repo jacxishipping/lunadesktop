@@ -575,7 +575,12 @@ mod tests {
         assert_eq!(redact_text(line), line);
         // Fake value, built with concat! so no token-shaped
         // literal sits in the file for secret scanners to flag.
-        let secret_line = concat!("type value=", "sk-", "live-4eC39HqLyjWDarjtT1zdp7dc", " app=FixtureApp");
+        let secret_line = concat!(
+            "type value=",
+            "sk-",
+            "live-4eC39HqLyjWDarjtT1zdp7dc",
+            " app=FixtureApp"
+        );
         assert!(redact_text(secret_line).contains(REDACTED));
         assert!(!redact_text(secret_line).contains("sk-live"));
     }

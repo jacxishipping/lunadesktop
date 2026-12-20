@@ -10,6 +10,7 @@
 //! (a prompt-injected agent must not be able to approve its own
 //! high-risk action by painting "yes" on screen).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -154,10 +155,13 @@ impl ApprovalStore {
     }
 
     /// Consume a pending approval: it must exist, not be expired,
-    /// and match the app and command. Consumed approvals cannot be
-    /// reused.
+    /// and match the app and command. A create-new marker makes
+    /// consumption one-shot across stale instances and processes.
     pub fn consume(&mut self, id: &str, app: &str, command: &str) -> bool {
         let now = now_ms();
+        if !valid_approval_id(id) {
+            return false;
+        }
         let found = self.file.pending.iter().position(|p| {
             p.id == id
                 && p.expires_at_ms > now
@@ -166,6 +170,41 @@ impl ApprovalStore {
         });
         match found {
             Some(index) => {
+                let marker_dir = self.root.join("approvals-consumed");
+                if std::fs::create_dir_all(&marker_dir).is_err() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if std::fs::set_permissions(&marker_dir, std::fs::Permissions::from_mode(0o700))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                let marker_path = marker_dir.join(format!("{id}.used"));
+                let mut marker = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(marker_path)
+                {
+                    Ok(marker) => marker,
+                    Err(_) => return false,
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if marker
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                if writeln!(marker, "{now}").is_err() || marker.sync_all().is_err() {
+                    return false;
+                }
                 self.file.pending.remove(index);
                 self.persist();
                 true
@@ -211,6 +250,17 @@ impl ApprovalStore {
     pub fn session_grants(&self) -> &[SessionGrant] {
         &self.file.session_grants
     }
+}
+
+/// Approval IDs are generated as `ap-` followed by lowercase base36.
+/// Validate before using an untrusted ID in a filename.
+fn valid_approval_id(id: &str) -> bool {
+    id.strip_prefix("ap-").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
 }
 
 /// Generate an approval id: `ap-` + base36.
@@ -292,6 +342,32 @@ mod tests {
         // A fresh store (new process) sees the consumed state.
         let store2 = ApprovalStore::load(&root, None);
         assert!(store2.pending().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_store_cannot_replay_consumed_approval() {
+        let root = tmp_root("stale-replay");
+        let mut first = ApprovalStore::load(&root, None);
+        let request = first.request("FixtureApp", "clipboard-set", "write clipboard");
+        let mut stale = ApprovalStore::load(&root, None);
+
+        assert!(first.consume(&request.id, "FixtureApp", "clipboard-set"));
+        assert!(
+            !stale.consume(&request.id, "FixtureApp", "clipboard-set"),
+            "a stale store copy must not authorize a replay"
+        );
+        let reloaded = ApprovalStore::load(&root, None);
+        assert!(!reloaded.pending().iter().any(|p| p.id == request.id));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_approval_id_is_not_used_as_a_path() {
+        let root = tmp_root("invalid-id");
+        let mut store = ApprovalStore::load(&root, None);
+        assert!(!store.consume("../../escape", "FixtureApp", "clipboard-set"));
+        assert!(!root.join("escape.used").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -10,7 +10,10 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(home: &std::path::Path, args: &[&str], mock: bool) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let mut cmd = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    );
     cmd.env("LUNA_DESKTOP_HOME", home);
     if mock {
         cmd.env("LUNA_DESKTOP_MOCK", "1");
@@ -186,14 +189,17 @@ fn real_adapter_fails_closed_without_bus() {
 fn mcp_tools_list_returns_75() {
     let home = luna_home("mcp");
     let _ = std::fs::remove_dir_all(&home);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", &home)
-        .env("LUNA_DESKTOP_MOCK", "1")
-        .arg("mcp")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn mcp");
+    let mut child = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", &home)
+    .env("LUNA_DESKTOP_MOCK", "1")
+    .arg("mcp")
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .expect("spawn mcp");
     use std::io::Write;
     let stdin = child.stdin.as_mut().expect("stdin");
     let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});

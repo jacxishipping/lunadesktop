@@ -6,10 +6,10 @@
 //! ref actions are proven through the mock, and coordinate input
 //! through the relay's own XTest driver in the live e2e, not here).
 //!
-//! The live tests are gated on the R0 test desktop (X socket
-//! /tmp/.X11-unix/X0) and ffmpeg, like tests/relay.rs: without
-//! them there is nothing to capture, and the test reports a skip
-//! instead of a false pass or fail.
+//! The live tests require the R0 test desktop (X socket
+//! /tmp/.X11-unix/X0) and ffmpeg, like tests/relay.rs. Local runs may
+//! skip when those are absent; CI sets LUNA_REQUIRE_LIVE_RELAY_TESTS
+//! so missing setup fails rather than silently passing.
 
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -28,7 +28,10 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 
 /// Run one CLI command to completion; returns (envelope, code).
 fn run(home: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let mut cmd = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    );
     cmd.env("LUNA_DESKTOP_HOME", home);
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("DISPLAY");
@@ -44,20 +47,26 @@ fn run(home: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]) -> (Va
     (value, output.status.code().unwrap_or(-1))
 }
 
+fn live_prerequisite_missing(reason: &str) -> bool {
+    if std::env::var_os("LUNA_REQUIRE_LIVE_RELAY_TESTS").is_some() {
+        panic!("required live relay test prerequisite missing: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+    false
+}
+
 fn live_desktop_ready() -> bool {
     if !std::path::Path::new("/tmp/.X11-unix/X0").exists() {
-        eprintln!("SKIP: no X socket /tmp/.X11-unix/X0 — the R0 test desktop is not running");
-        return false;
+        return live_prerequisite_missing(
+            "no X socket /tmp/.X11-unix/X0; start scripts/test-desktop.sh",
+        );
     }
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .output();
     match out {
         Ok(out) if String::from_utf8_lossy(&out.stdout).contains("libx264") => true,
-        _ => {
-            eprintln!("SKIP: ffmpeg with libx264 is not installed");
-            false
-        }
+        _ => live_prerequisite_missing("ffmpeg with libx264 is not installed"),
     }
 }
 
@@ -175,17 +184,20 @@ fn pair_and_watch(ws: &mut Ws, home: &std::path::Path, device: &str) -> String {
 /// the old `stop_server` only ran at the end of a passing test,
 /// which is how servers were left running after failed runs.
 fn start_server(home: &std::path::Path) -> RelayServerGuard {
-    let server: Child = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", home)
-        .env("DISPLAY", ":0")
-        .env("LUNA_DESKTOP_MOCK", "1")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .args(["relay", "start", "--port", "0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn relay start");
+    let server: Child = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", home)
+    .env("DISPLAY", ":0")
+    .env("LUNA_DESKTOP_MOCK", "1")
+    .env_remove("DBUS_SESSION_BUS_ADDRESS")
+    .args(["relay", "start", "--port", "0"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn relay start");
     let mut guard = RelayServerGuard::new(server, home.to_path_buf(), 0);
     let deadline = Instant::now() + Duration::from_secs(15);
     let active = loop {

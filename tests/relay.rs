@@ -2,11 +2,11 @@
 //! the real test desktop (Xvfb :0), the real WSS stream, and the
 //! real viewer page.
 //!
-//! The live tests are gated on the R0 test desktop (X socket
-//! /tmp/.X11-unix/X0) and ffmpeg: without them there is nothing to
-//! capture, and the test reports a skip instead of a false pass or
-//! a false fail. On this VM the desktop is left running by R0.
-//! `relay status` / bad-display tests run anywhere.
+//! The live tests require the R0 test desktop (X socket
+//! /tmp/.X11-unix/X0) and ffmpeg. Local runs may skip when those are
+//! absent; CI sets LUNA_REQUIRE_LIVE_RELAY_TESTS so missing setup
+//! fails instead of silently passing. `relay status` / bad-display
+//! tests run anywhere.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -26,7 +26,10 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 
 /// Run one CLI command to completion; returns (envelope, code).
 fn run(home: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let mut cmd = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    );
     cmd.env("LUNA_DESKTOP_HOME", home);
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("DISPLAY");
@@ -42,22 +45,30 @@ fn run(home: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]) -> (Va
     (value, output.status.code().unwrap_or(-1))
 }
 
+/// Fail in required-live mode; otherwise skip a live test with a
+/// clear reason when its external prerequisites are unavailable.
+fn live_prerequisite_missing(reason: &str) -> bool {
+    if std::env::var_os("LUNA_REQUIRE_LIVE_RELAY_TESTS").is_some() {
+        panic!("required live relay test prerequisite missing: {reason}");
+    }
+    eprintln!("SKIP: {reason}");
+    false
+}
+
 /// The live test desktop is up (X socket present) and ffmpeg with
 /// libx264 is installed.
 fn live_desktop_ready() -> bool {
     if !std::path::Path::new("/tmp/.X11-unix/X0").exists() {
-        eprintln!("SKIP: no X socket /tmp/.X11-unix/X0 — the R0 test desktop is not running");
-        return false;
+        return live_prerequisite_missing(
+            "no X socket /tmp/.X11-unix/X0; start scripts/test-desktop.sh",
+        );
     }
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .output();
     match out {
         Ok(out) if String::from_utf8_lossy(&out.stdout).contains("libx264") => true,
-        _ => {
-            eprintln!("SKIP: ffmpeg with libx264 is not installed");
-            false
-        }
+        _ => live_prerequisite_missing("ffmpeg with libx264 is not installed"),
     }
 }
 
@@ -67,8 +78,8 @@ fn read_active(home: &std::path::Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// Plain-HTTP GET over a raw TCP connection (no TLS): the viewer
-/// page is served on loopback HTTP as well as HTTPS.
+/// Plain-HTTP GET over loopback TCP (no TLS), used for both the
+/// public-session denial and loopback viewer-page tests.
 fn http_get(port: u16, path: &str) -> (String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to relay http");
     stream
@@ -202,6 +213,18 @@ fn read_until(
     None
 }
 
+/// Send one JSON text message and wait for a reply containing `needle`.
+fn send_and_wait(
+    ws: &mut tungstenite::WebSocket<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>,
+    msg: Value,
+    needle: &str,
+    secs: u64,
+) -> Option<String> {
+    ws.send(tungstenite::Message::Text(msg.to_string().into()))
+        .expect("send message");
+    read_until(ws, needle, None, secs)
+}
+
 /// Pair with the host code, then watch with the issued token.
 /// Returns the watch token.
 fn pair_and_watch(
@@ -243,17 +266,20 @@ fn pair_and_watch(
 /// test runs, because the old `stop_server` only ran at the end
 /// of a passing test.
 fn start_server(home: &std::path::Path, extra_args: &[&str]) -> RelayServerGuard {
-    let server: Child = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", home)
-        .env("DISPLAY", ":0")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .args(["relay", "start", "--port", "0"])
-        .args(extra_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn relay start");
+    let server: Child = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", home)
+    .env("DISPLAY", ":0")
+    .env_remove("DBUS_SESSION_BUS_ADDRESS")
+    .args(["relay", "start", "--port", "0"])
+    .args(extra_args)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn relay start");
     let mut guard = RelayServerGuard::new(server, home.to_path_buf(), 0);
     let deadline = Instant::now() + Duration::from_secs(15);
     let active = loop {
@@ -612,10 +638,10 @@ fn relay_viewer_pause_resume_stop() {
     let mut guard = start_server(&home, &[]);
     let port = guard.port();
     let mut ws = wss_connect(&home, port);
-    let _token = pair_and_watch(&mut ws, &home, "pause-test");
+    let token = pair_and_watch(&mut ws, &home, "pause-test");
     // Pause from the viewer channel.
     ws.send(tungstenite::Message::Text(
-        serde_json::json!({"command": "relay.pause"})
+        serde_json::json!({"command": "relay.pause", "token": token})
             .to_string()
             .into(),
     ))
@@ -658,7 +684,7 @@ fn relay_viewer_pause_resume_stop() {
     );
     // Resume from the viewer channel: the same click now works.
     ws.send(tungstenite::Message::Text(
-        serde_json::json!({"command": "relay.resume"})
+        serde_json::json!({"command": "relay.resume", "token": token})
             .to_string()
             .into(),
     ))
@@ -673,7 +699,7 @@ fn relay_viewer_pause_resume_stop() {
     assert!(clicked.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
     // Stop from the viewer channel: task + stream end at once.
     ws.send(tungstenite::Message::Text(
-        serde_json::json!({"command": "relay.stop"})
+        serde_json::json!({"command": "relay.stop", "token": token})
             .to_string()
             .into(),
     ))
@@ -688,6 +714,77 @@ fn relay_viewer_pause_resume_stop() {
     assert!(
         read_active(&home).is_none(),
         "viewer stop must remove the indicator"
+    );
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Viewer lifecycle commands are authorized by the submitted live token,
+/// not by the fact that a WebSocket connection already started watching.
+#[test]
+fn relay_viewer_controls_require_a_valid_watch_token() {
+    if !live_desktop_ready() {
+        return;
+    }
+    let home = luna_home("control-token-required");
+    let _ = std::fs::remove_dir_all(&home);
+    let guard = start_server(&home, &[]);
+    let port = guard.port();
+    let mut ws = wss_connect(&home, port);
+    let token = pair_and_watch(&mut ws, &home, "auth-test");
+
+    let refused = send_and_wait(
+        &mut ws,
+        serde_json::json!({"command": "relay.pause", "token": "invalid"}),
+        "\"ok\":false",
+        5,
+    );
+    assert!(refused.is_some(), "pause with an invalid token must fail");
+    let pause_path = home.join("relay").join("pause.json");
+    let paused = std::fs::read_to_string(&pause_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("paused").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    assert!(!paused, "invalid pause must not pause Luna");
+
+    let paused_reply = send_and_wait(
+        &mut ws,
+        serde_json::json!({"command": "relay.pause", "token": token}),
+        "relay.paused",
+        5,
+    );
+    assert!(paused_reply.is_some(), "valid pause token must work");
+    let refused = send_and_wait(
+        &mut ws,
+        serde_json::json!({"command": "relay.resume", "token": "invalid"}),
+        "\"ok\":false",
+        5,
+    );
+    assert!(refused.is_some(), "resume with an invalid token must fail");
+    let pause: Value = serde_json::from_str(
+        &std::fs::read_to_string(&pause_path).expect("pause.json must remain present"),
+    )
+    .expect("pause.json parses");
+    assert_eq!(pause.get("paused").and_then(|v| v.as_bool()), Some(true));
+
+    let resumed = send_and_wait(
+        &mut ws,
+        serde_json::json!({"command": "relay.resume", "token": token}),
+        "relay.resumed",
+        5,
+    );
+    assert!(resumed.is_some(), "valid resume token must work");
+    let refused = send_and_wait(
+        &mut ws,
+        serde_json::json!({"command": "relay.stop", "token": "invalid"}),
+        "\"ok\":false",
+        5,
+    );
+    assert!(refused.is_some(), "stop with an invalid token must fail");
+    assert!(
+        read_active(&home).is_some(),
+        "invalid stop must keep the relay live"
     );
     drop(guard);
     let _ = std::fs::remove_dir_all(&home);
@@ -920,9 +1017,10 @@ fn relay_server_guard_cleans_up_on_drop() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// R4 LAN test: `--public` binds the LAN (not just loopback),
-/// `relay status` reports public + the LAN IP, the session URL
-/// carries the LAN IPv4, and the audit log records the LAN bind.
+/// `--public` binds the LAN (not just loopback), reports HTTPS-only
+/// viewer links, and refuses plaintext HTTP before rendering the
+/// viewer page. `relay status` carries the LAN IPv4 and the audit
+/// log records the LAN bind.
 /// The bind itself is proven from the kernel socket table
 /// (`/proc/net/tcp`): a same-VM HTTP GET to the LAN IP cannot
 /// prove it here, because the egress gateway intercepts
@@ -933,12 +1031,12 @@ fn relay_server_guard_cleans_up_on_drop() {
 /// cross-machine test for R4 as a whole). Gated on a LAN
 /// interface existing.
 #[test]
-fn relay_public_binds_lan_and_serves_viewer() {
+fn relay_public_binds_lan_and_refuses_plaintext_viewer() {
     if !live_desktop_ready() {
         return;
     }
     let Some(lan) = luna_desktop_remote::lan_ipv4() else {
-        eprintln!("SKIP: no LAN IPv4 on this host — nothing to bind publicly");
+        live_prerequisite_missing("no LAN IPv4 address is available for the public-bind test");
         return;
     };
     let lan = lan.to_string();
@@ -974,8 +1072,33 @@ fn relay_public_binds_lan_and_serves_viewer() {
             .contains(&lan),
         "the session URL must carry the LAN IPv4, not 127.0.0.1: {status}"
     );
-    // The public server still serves normally over loopback:
-    // pair, watch, receive video.
+    let (head, body) = http_get(port, "/");
+    assert!(
+        head.contains("403 Forbidden"),
+        "public plaintext HTTP must be denied: {head}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&body).contains("MediaSource"),
+        "the public plaintext response must not expose the viewer page"
+    );
+    let (link, code) = run(&home, &["relay", "link"], &[]);
+    assert_eq!(code, 0, "public viewer link must be issued: {link}");
+    let link_data = link.get("data").expect("link data");
+    assert!(
+        link_data
+            .get("viewer_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .starts_with("https://"),
+        "public viewer link must use HTTPS: {link}"
+    );
+    assert!(
+        link_data
+            .get("viewer_url_plain")
+            .is_some_and(Value::is_null),
+        "public session must not expose a plaintext token URL: {link}"
+    );
+    // A watcher still pairs, watches, and receives video over WSS.
     let mut ws = wss_connect(&home, port);
     let _token = pair_and_watch(&mut ws, &home, "lan-test");
     let mut saw_video = false;
@@ -1020,7 +1143,7 @@ fn relay_loopback_only_refuses_lan_connections() {
         return;
     }
     let Some(lan) = luna_desktop_remote::lan_ipv4() else {
-        eprintln!("SKIP: no LAN IPv4 on this host — nothing to refuse on");
+        live_prerequisite_missing("no LAN IPv4 address is available for the loopback-bind test");
         return;
     };
     let _ = lan;

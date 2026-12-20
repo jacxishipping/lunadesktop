@@ -9,6 +9,24 @@ use crate::mock::{MOCK_PNG_BASE64, assign_refs};
 use crate::refs::{CaptureProof, RefKind, SavedRef, capture_proof, parse_ref, resolve_or_error};
 use crate::state::{self, RefMap};
 
+fn window_for_tree_ref<'a>(
+    snapshot: &'a crate::snapshot::Snapshot,
+    element: &crate::snapshot::Element,
+) -> Option<&'a crate::snapshot::Window> {
+    let mut owners = snapshot.windows.iter().filter(|window| {
+        window
+            .root
+            .find_first(&|candidate| candidate.id == element.id, 50)
+            .is_some()
+    });
+    let owner = owners.next()?;
+    if owners.next().is_some() {
+        None
+    } else {
+        Some(owner)
+    }
+}
+
 pub(crate) fn cmd_snapshot(ctx: &Context<'_>, args: &Args) -> Result<Value, LunaError> {
     if args.has("vision") && args.flag("since").is_some() {
         return Err(LunaError::invalid_args(
@@ -75,8 +93,13 @@ pub(crate) fn cmd_snapshot(ctx: &Context<'_>, args: &Args) -> Result<Value, Luna
     let elements = assign_refs(&mut filtered);
     let mut refs = Vec::new();
     for (number, element) in &elements {
-        let window = filtered.windows.first().cloned().unwrap_or_default();
-        let proof = capture_proof(element, &window, filtered.complete);
+        let owner = window_for_tree_ref(&filtered, element);
+        let window = owner.cloned().unwrap_or_default();
+        let proof = if owner.is_some() {
+            capture_proof(element, &window, filtered.complete)
+        } else {
+            CaptureProof::Unproven
+        };
         let mut stored = element.clone();
         if luna_desktop_policy::redact::looks_like_secret(&stored.value) {
             stored.value = luna_desktop_policy::redact::REDACTED.to_string();
@@ -152,39 +175,48 @@ fn cmd_vision_snapshot(ctx: &Context<'_>, args: &Args) -> Result<Value, LunaErro
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let (elements, adapter_name) = crate::vision_ops::ground_elements(ctx)?;
-    let window = snapshot.windows.first().cloned().unwrap_or_default();
-    let saved = crate::vision_ops::vision_refs(&snapshot_id, &elements, &window);
+    let saved = crate::vision_ops::vision_refs(&snapshot_id, &elements, &snapshot.windows);
     let map = RefMap {
         snapshot_id: snapshot_id.clone(),
         refs: saved.clone(),
     };
     state::store_refmap(&ctx.root, &map)?;
     let _ = state::store_snapshot(&ctx.root, &snapshot);
-    // Vision grouping: by the region each grounded element
-    // reported, falling back to the window.
+    // Vision grouping includes the uniquely matched owner window;
+    // elements without one stay explicitly unattributed.
     let mut groups: Vec<Value> = Vec::new();
-    let mut by_region: std::collections::BTreeMap<String, Vec<Value>> =
+    let mut by_region: std::collections::BTreeMap<(String, String, String), Vec<Value>> =
         std::collections::BTreeMap::new();
     for (element, saved_ref) in elements.iter().zip(saved.iter()) {
         let region = if element.region.is_empty() {
-            window.title.clone()
+            saved_ref.window_title.clone()
         } else {
             element.region.clone()
         };
-        by_region.entry(region).or_default().push(json!({
+        let key = (
+            saved_ref.window_id.clone(),
+            saved_ref.window_title.clone(),
+            region,
+        );
+        by_region.entry(key).or_default().push(json!({
             "ref": saved_ref.render(),
             "role": element.role,
             "name": element.text,
             "confidence": element.confidence,
+            "proof": match saved_ref.proof {
+                CaptureProof::Unique => "Unique",
+                CaptureProof::Twins => "Twins",
+                CaptureProof::Unproven => "Unproven",
+            },
         }));
     }
-    for (name, items) in by_region {
+    for ((window_id, window_title, region), items) in by_region {
         let count = items.len();
         groups.push(json!({
-            "name": name,
+            "name": if region.is_empty() { "Unattributed screen region" } else { &region },
             "kind": "vision-region",
-            "window": window.title,
-            "window_id": window.id,
+            "window": if window_title.is_empty() { Value::Null } else { Value::String(window_title) },
+            "window_id": if window_id.is_empty() { Value::Null } else { Value::String(window_id) },
             "refs": count,
             "elements": items,
         }));
@@ -227,8 +259,13 @@ pub(crate) fn cmd_find(ctx: &Context<'_>, args: &Args) -> Result<Value, LunaErro
     let elements = assign_refs(&mut snapshot);
     let mut refs = Vec::new();
     for (number, element) in &elements {
-        let window = snapshot.windows.first().cloned().unwrap_or_default();
-        let proof = capture_proof(element, &window, snapshot.complete);
+        let owner = window_for_tree_ref(&snapshot, element);
+        let window = owner.cloned().unwrap_or_default();
+        let proof = if owner.is_some() {
+            capture_proof(element, &window, snapshot.complete)
+        } else {
+            CaptureProof::Unproven
+        };
         let mut saved = SavedRef::from_element(&snapshot_id, *number, element, &window, proof);
         saved.app = snapshot.app.clone();
         refs.push(saved);
@@ -259,8 +296,7 @@ fn cmd_vision_find(
     let snapshot_id = crate::refs::new_snapshot_id();
     snapshot.snapshot_id = snapshot_id.clone();
     let (elements, adapter_name) = crate::vision_ops::ground_elements(ctx)?;
-    let window = snapshot.windows.first().cloned().unwrap_or_default();
-    let saved = crate::vision_ops::vision_refs(&snapshot_id, &elements, &window);
+    let saved = crate::vision_ops::vision_refs(&snapshot_id, &elements, &snapshot.windows);
     state::store_refmap(
         &ctx.root,
         &RefMap {
@@ -286,8 +322,16 @@ fn cmd_vision_find(
             "region": element.region,
             "source": "vision",
             "adapter": adapter_name,
-            "window": window.title,
-            "window_id": window.id,
+            "window": if saved_ref.window_title.is_empty() {
+                Value::Null
+            } else {
+                Value::String(saved_ref.window_title.clone())
+            },
+            "window_id": if saved_ref.window_id.is_empty() {
+                Value::Null
+            } else {
+                Value::String(saved_ref.window_id.clone())
+            },
             "app": snapshot.app,
             "proof": match saved_ref.proof {
                 CaptureProof::Unique => "Unique",

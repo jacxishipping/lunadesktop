@@ -1,178 +1,57 @@
 # Luna Desktop — parity matrix (Phases 2–6, E2)
 
-Every command group crossed with macOS / Windows / Linux.
+This matrix describes real platform-adapter capability, not just code or mock behavior. `not-supported` means the real adapter does not currently provide that capability. A mock is a test fixture, not evidence of platform support; platform-neutral core behavior is labelled `core-only` where applicable.
 
-Statuses: `supported`, `headed-only`, `not-supported`,
-`untested-here`. A macOS/Windows cell that says `supported` still
-carries `untested-here` until a live rig runs it — "supported"
-there means "implemented from the spec", not "verified live".
-Linux cells distinguish the mock adapter (verified on this VM)
-from the real adapter (fails closed on this headless VM: no D-Bus
-session bus, no AT-SPI, no Wayland session).
-
-This file must match the table in `crates/core/src/parity.rs`;
-`tests/parity.rs` asserts that.
+The source of the command-group table is `crates/core/src/parity.rs`; `tests/parity.rs` checks that each command-group row contains its three source status strings. It does not compare cell positions or reason text. Current implementation facts: the real Linux adapter fails closed, AT-SPI tree access is unimplemented, and Wayland operations are unavailable stubs. macOS `ObservationOps`, `ActionOps`, and `InputOps` are empty, and its ScreenCaptureKit capture entry point returns `PLATFORM_NOT_SUPPORTED`. Windows retains element tokens, but UIA dispatch always returns `PLATFORM_NOT_SUPPORTED` and `InputOps` is empty. None of those mock/core mechanisms establish native desktop support.
 
 | Group | macOS | Windows | Linux |
 |---|---|---|---|
-| Observe (snapshot, find, get, is, screenshot, list-surfaces) | supported — untested-here | supported — untested-here | supported (mock); denied on headless VM |
-| Act on a ref (click, type, set-value, check, toggle, focus, ...) | supported — untested-here | supported — untested-here | supported (mock); denied on headless VM |
-| Keyboard & mouse (press, hover, drag, mouse-move, mouse-click, mouse-wheel) | headed-only — untested-here | headed-only — untested-here | headed-only; mock supports press/mouse-click |
-| Held input (key-down, key-up, mouse-down, mouse-up) | supported via daemon — untested-here | supported via daemon — untested-here | supported via daemon (mock verified) |
-| Apps & windows (launch, list-apps, list-windows, focus, resize, ...) | supported — untested-here | supported — untested-here | supported (mock); denied on headless VM |
-| Notifications (list, dismiss, action) | supported — untested-here | supported — untested-here | supported (mock); denied on headless VM |
-| Clipboard (get, set, clear) | headed-only for write — untested-here | headed-only for write — untested-here | supported (mock); write needs --headed |
-| Wait (wait-for, wait-for-gone) | supported — untested-here | supported — untested-here | supported (mock polling); D-Bus signals untested |
-| Sessions (session start/list/end/show, daemon activation) | supported — untested-here | supported — untested-here | supported (daemon verified) |
-| Trace & cursor overlay | supported — untested-here | supported — untested-here | supported (trace); Wayland overlay not live-tested |
-| Sandboxes (create, list, start, stop, exec, destroy, show, status) | not-supported | not-supported | supported (namespace tier); mock verified |
-| System (status, permissions, version, batch, skills) | supported — untested-here | supported — untested-here | supported |
+| Observe (snapshot, find, get, is, screenshot, list-surfaces) | not-supported | not-supported | not-supported (real adapter); mock/test only |
+| Act on a ref (click, type, set-value, check, toggle, focus, ...) | not-supported | not-supported | not-supported (real adapter); mock/test only |
+| Keyboard & mouse (press, hover, drag, mouse-move, mouse-click, mouse-wheel) | not-supported | not-supported | not-supported (real adapter); mock fixture only |
+| Held input (key-down, key-up, mouse-down, mouse-up) | not-supported | not-supported | not-supported (real adapter); mock/core tests only |
+| Apps & windows (launch, list-apps, list-windows, focus, resize, ...) | not-supported | not-supported | not-supported (real adapter); mock/test only |
+| Notifications (list, dismiss, action) | not-supported | not-supported | not-supported (real adapter); mock/test only |
+| Clipboard (get, set, clear) | not-supported | not-supported | not-supported (real adapter); mock fixture only |
+| Wait (wait-for, wait-for-gone) | not-supported | not-supported | not-supported (real adapter); mock polling only |
+| Sessions (session start/list/end/show, daemon activation) | core-only; native daemon transport unavailable | core-only; native daemon transport unavailable | core/daemon supported (not desktop-adapter support) |
+| Trace & cursor overlay | core trace only; cursor overlay unsupported | core trace only; cursor overlay unsupported | core trace only; Wayland overlay unavailable |
+| Sandboxes (create, list, start, stop, exec, destroy, show, status) | not-supported | not-supported | supported (namespace tier; verified here) |
+| System (status, permissions, version, batch, skills) | core reporting only; OS operations unsupported | core reporting only; OS operations unsupported | core reporting; desktop operations unsupported |
+
+## Reasons and scope
+
+- **Observe, actions, input, apps/windows, notifications, clipboard, and wait:** macOS tree/action/input traits are empty, and native capture returns `PLATFORM_NOT_SUPPORTED`. Windows has retained-token bookkeeping, but UIA dispatch is unavailable and input methods are not implemented. Linux observation and system operations fail closed; AT-SPI tree access is unimplemented. A missing D-Bus session bus produces a permission-denied result, while a bus without an AT-SPI client produces `PLATFORM_NOT_SUPPORTED`. The mock adapter exercises fixture behavior only; it does not establish Linux platform capability.
+- **Wayland:** status reports Wayland input, portal capture, and cursor overlay as unavailable. A Wayland session is not enough to claim these operations work; no compositor/portal session implementation has been verified here.
+- **Sessions and trace:** session-file bookkeeping and trace formats are core features. The macOS Unix-socket and Windows named-pipe daemon transports are stubs. Linux daemon/core tests do not establish support for desktop observation or control.
+- **Sandboxes:** the Linux namespace tier was exercised here; it runs `unshare` with fresh tmpfs mounts over `$HOME` and `/tmp`, but the host filesystem outside those mounts remains visible (no chroot in this tier). Windows Sandbox is a `.wsb` configuration generator plus capability reporting, and the macOS VM provider is capability reporting only; neither is a runnable sandbox implementation here.
+- **System:** status and permission guidance can report platform availability without implementing the corresponding OS operations. Batch, skills, session bookkeeping, and other core features must not be read as native-adapter parity.
 
 ## Luna Relay — per-platform capabilities (R5)
 
-The same rows `doctor` (`relay_platforms`) and `relay status`
-(`capabilities`) report — the single source is
-`crates/core/src/relay_caps.rs`, so this table, doctor, and
-status cannot drift apart. "Implemented — untested-live" means
-the code exists and compiles for that target but has never run
-on a real machine of that platform here.
+The relay capability report in `crates/core/src/relay_caps.rs` is the source for the relay rows. The Windows status below is a source-level report, not evidence of a working Windows capture implementation. There is no Windows build/runtime validation or verified Windows frame capture in this environment.
 
 | Platform | Capture | Encoder | Status |
 |---|---|---|---|
 | Linux | ffmpeg x11grab (X11) | ffmpeg + libx264 (H.264 fMP4) | working — live-tested on the R0 test desktop (R1–R5) |
-| Windows | WinRT GraphicsCapture (Direct3D11 frame pool) — primary; DXGI duplication via ffmpeg `ddagrab` — fallback; GDI via ffmpeg `gdigrab` — last resort | ffmpeg + libx264 (H.264 fMP4) | implemented — untested-live (R4) |
+| Windows | Source describes WinRT GraphicsCapture / D3D11, with DXGI `ddagrab` and GDI `gdigrab` fallbacks; not Windows-verified | Source reports ffmpeg + libx264 (H.264 fMP4); not Windows-verified | reported as implemented — untested-live; Windows build, runtime, and capture remain unverified (R4) |
 | macOS | not implemented | ffmpeg + libx264 (would apply) | not-done |
 
-Relay serving (WSS host, pairing, links, policy choke point,
-audit log, viewer control) is platform-neutral code and is the
-same on Linux and Windows: on Windows the relay session is
-driven through the same `serve_relay` + `RelayStream`, with the
-capture swapped behind the `VideoCapture` trait
-(`crates/relay/src/capture.rs`) and the host indicator as a
-Win32 message box instead of xmessage. The Windows indicator
-has no Stop button in R4 (informational only); the host stops
-the relay with `relay stop` / `relay takeover`.
+Windows relay-serving and capture integration is not verified here. Although platform-neutral relay code and Windows-specific source paths exist in the repository, no Windows host build, relay startup, indicator, or frame capture has been tested here. The cross-machine live test — Luna driving a Windows desktop on a real task while the user watches, pauses, and stops it, with the run in the audit log — is NOT DONE. No Windows live rig exists in this environment, and no Windows frame has been captured through the source-described path.
 
-LAN reach (`--public`, R4): binds 0.0.0.0, URLs carry the LAN
-IPv4, the bind is audited and shown on the indicator; watching
-still needs pairing + a live token, and no public tunnel is
-ever created. Default is still loopback-only. **R5 fix:** the relay certificate now carries the LAN IPv4
-as an IP SAN (`ensure_cert_with_sans`, marker in
-`remote/cert-sans.json`), so a strict TLS client verifying
-the LAN IP succeeds — verified by a rustls handshake test
-and `openssl x509` on a live `--public` session. The cert is
-regenerated (loudly, on stderr) when a `--public` session
-asks for a LAN SAN the current cert does not carry; loopback
-sessions never trigger a regeneration. A same-VM TCP
-connection to the LAN IP is still intercepted by this
-environment's egress gateway, so a live LAN watch from
-another machine is NOT DONE.
+LAN reach (`--public`, R4) binds `0.0.0.0`, uses LAN IPv4 URLs, audits and displays the bind, and still requires pairing plus a live token; no public tunnel is created and the default remains loopback-only. **R5 certificate change:** the relay certificate includes the LAN IPv4 as an IP SAN (`ensure_cert_with_sans`, marker in `remote/cert-sans.json`). A rustls handshake test and `openssl x509` on a live `--public` session verified the certificate change. A same-VM TCP connection to the LAN IP is intercepted by this environment's egress gateway, so a live LAN watch from another machine is NOT DONE.
 
-Recording (R5): `relay start --record <name>` records the
-session's fMP4 video (one segment per capture run) + a
-redacted timestamped event timeline + a manifest under
-`<root>/relay/recordings/<name>/`; `relay replay` verifies
-the video decodes and replays the linked action script
-through the same policy choke point as a live run, with each
-step lined up against the video timeline. Recording is
-host-enabled per session and off by default. Masks are viewer
-overlays, not burned into the video.
+Recording (`relay start --record <name>`) stores session fMP4 video, a redacted timestamped event timeline, and a manifest under `<root>/relay/recordings/<name>/`; replay verifies video decoding and replays the linked action script through the policy choke point. Recording is host-enabled per session and off by default. Masks are viewer overlays, not burned into the video. These source/core-level features do not verify Windows capture or native desktop control.
 
-**What R5 did not verify (the plan's exit test):** the
-cross-machine live test — Luna here driving Tillie's Windows
-desktop on a real task while she watches live, pauses it, and
-stops it, with the whole run in the audit log — is NOT DONE.
-No Windows live rig exists in this environment, Tillie's
-Windows device was not contacted (read-only Clideos tools do
-not allow installs, shell, or file writes), and no Windows
-frame has ever been captured through the R4 code. The Windows
-row stays "implemented — untested-live" until that test runs
-on a real Windows machine.
+## Core-feature verification boundaries (Phases 3–6)
 
-## Reasons
+The following are core or fixture results, not evidence of macOS, Windows, or real Linux desktop-adapter parity. No macOS or Windows live run exists here. The real Linux adapter was exercised only for status/fail-closed behavior; mock-based tests use a fixture adapter.
 
-- **Observe / Act on a ref / Apps & windows / Notifications / Wait /
-  System (macOS, Windows):** No macOS or Windows live rig exists
-  in this environment; implemented from the spec, never run live
-  here.
-- **Act on a ref (Windows):** Retained element tokens implemented
-  and unit-tested; UIA dispatch requires a Windows host and is not
-  live-verified here.
-- **Keyboard & mouse (macOS, Windows):** Physical input needs
-  `--headed`; no live rig exists here.
-- **Keyboard & mouse (Linux):** Physical input needs `--headed`;
-  mock adapter verified here, real input needs a headed session.
-- **Held input (macOS, Windows):** No live rig exists here.
-- **Held input (Linux):** Daemon holds keys/buttons; verified end
-  to end against the mock adapter. Real-device held input needs a
-  headed session.
-- **Observe / Act / Apps & windows / Notifications (Linux):** Mock
-  adapter verified here; real adapter fails closed on this headless
-  VM (no D-Bus session bus).
-- **Clipboard (macOS, Windows):** Write needs `--headed`; no live
-  rig exists here.
-- **Clipboard (Linux):** Mock adapter verified here; write needs
-  `--headed`.
-- **Wait (Linux):** Mock polling verified here; the D-Bus signal
-  subscription path needs a desktop session.
-- **Sessions (macOS):** Session files are platform-neutral, but the
-  daemon socket transport is a Unix-socket stub on non-Linux hosts;
-  not run here.
-- **Sessions (Windows):** Session files are platform-neutral, but
-  the daemon socket transport is a named-pipe stub on Windows; not
-  run here.
-- **Sessions (Linux):** Session start activates the session for
-  daemon callers; crash resume verified in daemon unit tests.
-- **Trace & cursor overlay (macOS, Windows):** No live rig exists
-  here.
-- **Trace & cursor overlay (Linux):** Trace JSONL verified here;
-  Wayland cursor overlay path is implemented and gated on Wayland
-  detection, but no Wayland session exists on this VM.
-- **Sandboxes (all):** Phase 5 wired the Linux namespace tier
-  (verified here: guest uid 0, only `lo`, files gone after
-  `reset`); Windows Sandbox is a `.wsb` config generator plus
-  capability reporting and the macOS VM provider is capability
-  reporting only — neither was ever run here.
-- **System (Linux):** `status`/`permissions` report the headless VM
-  honestly (accessibility denied, no D-Bus bus); batch and skills
-  verified here.
+- **Policy, approvals, redaction, audit, dry-run (Phase 3):** exercised in core and against mock fixtures; behavior against real desktop applications is unverified.
+- **Vision and smart snapshots (Phase 4):** vision refs, confidence thresholds, diffs, grouping, and tree-health logic were exercised with fixtures. Real OCR was not run here and no real desktop snapshot was captured.
+- **MCP v2, SDKs, remote, leases (Phase 5):** core/in-process MCP, SDK, WSS, policy, and lease tests used mock/core paths. No live screen relay or Windows desktop was driven remotely.
+- **Recorder/replay, app skills, doctor (Phase 6):** fixture-based record/replay and skills tests do not establish native platform support. Doctor reports the headless Linux environment honestly (accessibility denied, no D-Bus bus, no display); this is not a successful desktop-adapter test. No recorded flow has been replayed on macOS or Windows.
 
-## Phase 3–6 updates
+## What these environment limits mean
 
-These layers are platform-neutral code exercised on this VM
-against the mock adapter and the headless Linux adapter only;
-no macOS/Windows live run exists for any of them.
-
-- **Policy, approvals, redaction, audit, dry-run (Phase 3):**
-  engine, tiers, and the single choke point are verified here
-  (mock + headless Linux). Policy against real apps is
-  unverified; approval expiry is by construction, not
-  adversarially tested.
-- **Vision + smart snapshots (Phase 4):** vision refs,
-  confidence thresholds, diffs, grouping, cross-window
-  `find`, tree health — verified here with the fixture
-  adapter. Real OCR was never run (tesseract is not
-  installed here); vision on a real desktop is unverified.
-- **MCP v2, SDKs, remote, leases (Phase 5):** in-process MCP
-  v2 (same 75 tools), Python/TypeScript SDKs, WSS remote
-  with host policy, input leases — verified here against
-  the mock adapter. No live screen relay; remote is
-  loopback-only request/response; no Windows desktop was
-  ever driven remotely.
-- **Recorder / replay / app skills / doctor (Phase 6):**
-  record/replay round trip and the changed-tree regression
-  failure verified here on the mock adapter; skills
-  generation verified against FixtureApp; doctor verified
-  here (overall `fail`: accessibility denied, no D-Bus
-  bus, no display — honestly reported, not faked ok).
-  Recorded flows have not been replayed on macOS or
-  Windows, and no live desktop was used for any of it.
-
-## What "untested-here" means
-
-This VM is a headless Linux box: no D-Bus session bus, no AT-SPI,
-no Wayland session, no tesseract. macOS and Windows live rigs do
-not exist in this environment. Nothing in the macOS/Windows
-columns was run live, and this matrix says so in every cell rather
-than claiming parity that was never exercised. Closing that gap
-needs real Mac / Windows machines before 1.0.
+This is a headless Linux environment without a D-Bus session bus, AT-SPI implementation, Wayland session, or tesseract. macOS and Windows live rigs do not exist here. The Linux mock is a test fixture only; Linux real-adapter calls fail closed. macOS and Windows adapter paths are not live-verified, and the known empty traits/unsupported dispatch described above must not be represented as implemented platform capability. Native parity requires implementing and validating these paths on the corresponding operating systems.

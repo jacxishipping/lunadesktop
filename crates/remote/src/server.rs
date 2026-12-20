@@ -382,7 +382,7 @@ pub fn serve_with_relay(
                 "mode": "watch-only",
                 "url": format!("wss://{url_host}:{actual_port}"),
                 "viewer_url": format!("https://{url_host}:{actual_port}/"),
-                "viewer_url_plain": format!("http://{url_host}:{actual_port}/"),
+                "viewer_url_plain": if public { Value::Null } else { Value::String(format!("http://{url_host}:{actual_port}/")) },
                 "port": actual_port,
                 "transport": "wss",
                 "bind": bind_addr,
@@ -448,8 +448,18 @@ pub fn serve_with_relay(
                     }
                     None => {}
                 }
+            } else if public {
+                // A public listener must never serve a viewer page
+                // over plaintext HTTP; keep bearer-token flows on TLS.
+                let body =
+                    "Plain HTTP viewer access is disabled for public relay sessions; use HTTPS.";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
             } else {
-                // Plain HTTP on loopback: the viewer page, no video.
+                // Plain HTTP is retained only for loopback sessions.
                 if let Ok((head, _)) = read_http_head(&mut stream) {
                     let path =
                         parse_http_head(&head).map(|(_, request)| request.uri().path().to_string());
@@ -666,14 +676,6 @@ fn relay_connection_loop(
                     continue;
                 }
                 if command == "relay.watch" {
-                    if streaming.is_some() {
-                        let _ = ws.send(Message::Text(
-                            Envelope::ok("relay", json!({"watching": true, "mode": "watch-only"}))
-                                .to_json()
-                                .into(),
-                        ));
-                        continue;
-                    }
                     // Token check when control is configured; R1
                     // servers without control still allow watch.
                     let token = request
@@ -695,6 +697,14 @@ fn relay_connection_loop(
                             }
                         }
                     }
+                    if streaming.is_some() {
+                        let _ = ws.send(Message::Text(
+                            Envelope::ok("relay", json!({"watching": true, "mode": "watch-only", "paused": control.as_ref().map(|c| c.is_paused()).unwrap_or(false)}))
+                                .to_json()
+                                .into(),
+                        ));
+                        continue;
+                    }
                     streaming = Some(factory());
                     let reply = Envelope::ok(
                         "relay",
@@ -709,48 +719,49 @@ fn relay_connection_loop(
                 if command == "relay.pause" || command == "relay.resume" {
                     match control {
                         Some(control) => {
-                            // The JSON "by" keeps the "viewer:<dev>"
-                            // shape; the audit detail spells it out
-                            // as separate words because the redactor
-                            // would hide "viewer:e2e-manual" as
-                            // password-like (the ':' counts as a
-                            // strong symbol) and the audit would lose
-                            // who paused.
-                            let by = watcher_device
-                                .clone()
-                                .map(|d| format!("viewer:{d}"))
-                                .unwrap_or_else(|| "viewer".to_string());
-                            let who = watcher_device
-                                .clone()
-                                .map(|d| format!("viewer device={d}"))
-                                .unwrap_or_else(|| "viewer".to_string());
-                            let result = if command == "relay.pause" {
-                                control.pause(&by)
-                            } else {
-                                control.resume(&by)
-                            };
-                            match result {
-                                Ok(()) => {
-                                    let paused = command == "relay.pause";
-                                    control.audit(
-                                        if paused { "pause" } else { "resume" },
-                                        &format!("by={who}"),
-                                    );
-                                    let reply =
-                                        Envelope::ok("relay", json!({"paused": paused})).to_json();
-                                    let _ = ws.send(Message::Text(reply.into()));
-                                    let note = json!({
-                                        "type": if paused { "relay.paused" } else { "relay.resumed" },
-                                        "by": by,
-                                    })
-                                    .to_string();
-                                    if ws.send(Message::Text(note.into())).is_err() {
-                                        break;
-                                    }
-                                }
+                            let token = request
+                                .get("token")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            match control.validate_watch(token.as_deref()) {
                                 Err(reason) => {
                                     let _ =
                                         ws.send(Message::Text(error_text("relay", &reason).into()));
+                                }
+                                Ok(device) => {
+                                    let by = format!("viewer:{device}");
+                                    let who = format!("viewer device={device}");
+                                    let result = if command == "relay.pause" {
+                                        control.pause(&by)
+                                    } else {
+                                        control.resume(&by)
+                                    };
+                                    match result {
+                                        Ok(()) => {
+                                            let paused = command == "relay.pause";
+                                            control.audit(
+                                                if paused { "pause" } else { "resume" },
+                                                &format!("by={who}"),
+                                            );
+                                            let reply =
+                                                Envelope::ok("relay", json!({"paused": paused}))
+                                                    .to_json();
+                                            let _ = ws.send(Message::Text(reply.into()));
+                                            let note = json!({
+                                                "type": if paused { "relay.paused" } else { "relay.resumed" },
+                                                "by": by,
+                                            })
+                                            .to_string();
+                                            if ws.send(Message::Text(note.into())).is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(reason) => {
+                                            let _ = ws.send(Message::Text(
+                                                error_text("relay", &reason).into(),
+                                            ));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -766,21 +777,31 @@ fn relay_connection_loop(
                 if command == "relay.stop" {
                     match control {
                         Some(control) => {
-                            let by = watcher_device
-                                .clone()
-                                .map(|d| format!("viewer:{d}"))
-                                .unwrap_or_else(|| "viewer".to_string());
-                            let reply = Envelope::ok("relay", json!({"stopped": true})).to_json();
-                            let _ = ws.send(Message::Text(reply.into()));
-                            let _ = ws.send(Message::Text(
-                                json!({"type": "relay.ended", "reason": "stopped by watcher"})
-                                    .to_string()
-                                    .into(),
-                            ));
-                            // Ends the task and the stream at once:
-                            // the control audits, removes the
-                            // indicator, and stops the relay process.
-                            control.request_stop(&by);
+                            let token = request
+                                .get("token")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            match control.validate_watch(token.as_deref()) {
+                                Err(reason) => {
+                                    let _ =
+                                        ws.send(Message::Text(error_text("relay", &reason).into()));
+                                }
+                                Ok(device) => {
+                                    let by = format!("viewer:{device}");
+                                    let reply =
+                                        Envelope::ok("relay", json!({"stopped": true})).to_json();
+                                    let _ = ws.send(Message::Text(reply.into()));
+                                    let _ = ws.send(Message::Text(
+                                        json!({"type": "relay.ended", "reason": "stopped by watcher"})
+                                            .to_string()
+                                            .into(),
+                                    ));
+                                    // Ends the task and the stream at once:
+                                    // the control audits, removes the
+                                    // indicator, and stops the relay process.
+                                    control.request_stop(&by);
+                                }
+                            }
                             return;
                         }
                         None => {

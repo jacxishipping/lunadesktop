@@ -15,7 +15,9 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(home: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let binary = std::env::var("CARGO_BIN_EXE_luna-desktop")
+        .expect("Cargo exposes the binary path at integration-test runtime");
+    let mut cmd = Command::new(binary);
     cmd.env("LUNA_DESKTOP_HOME", home);
     cmd.env("LUNA_DESKTOP_MOCK", "1");
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
@@ -210,8 +212,8 @@ fn vision_identical_labels_are_ambiguous() {
     std::fs::write(
         &fixture,
         r#"{"app": "FixtureApp", "elements": [
-            {"text": "OK", "role": "button", "x": 10, "y": 10, "width": 50, "height": 20, "confidence": 0.95},
-            {"text": "OK", "role": "button", "x": 200, "y": 10, "width": 50, "height": 20, "confidence": 0.93}
+            {"text": "OK", "role": "button", "x": 150, "y": 140, "width": 50, "height": 20, "confidence": 0.95},
+            {"text": "OK", "role": "button", "x": 250, "y": 140, "width": 50, "height": 20, "confidence": 0.93}
         ]}"#,
     )
     .expect("write twin fixture");

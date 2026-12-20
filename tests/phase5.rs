@@ -16,13 +16,16 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(home: &std::path::Path, args: &[&str]) -> (Value, i32) {
-    let output = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", home)
-        .env("LUNA_DESKTOP_MOCK", "1")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .args(args)
-        .output()
-        .expect("run luna-desktop");
+    let output = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", home)
+    .env("LUNA_DESKTOP_MOCK", "1")
+    .env_remove("DBUS_SESSION_BUS_ADDRESS")
+    .args(args)
+    .output()
+    .expect("run luna-desktop");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let value: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("CLI output was not a JSON envelope: {stdout}"));
@@ -39,16 +42,19 @@ fn err_code(envelope: &Value) -> Option<&str> {
 /// Start `remote serve` in the background; returns the child and
 /// the WSS url once the active indicator appears.
 fn start_remote(home: &std::path::Path) -> (Child, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", home)
-        .env("LUNA_DESKTOP_MOCK", "1")
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .args(["remote", "serve", "--port", "0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn remote serve");
+    let mut child = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", home)
+    .env("LUNA_DESKTOP_MOCK", "1")
+    .env_remove("DBUS_SESSION_BUS_ADDRESS")
+    .args(["remote", "serve", "--port", "0"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn remote serve");
     let active = home.join("remote").join("active.json");
     let mut url = String::new();
     for _ in 0..100 {

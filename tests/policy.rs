@@ -20,7 +20,10 @@ fn luna_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(home: &std::path::Path, args: &[&str], mock: bool) -> (Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let mut cmd = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    );
     cmd.env("LUNA_DESKTOP_HOME", home);
     if mock {
         cmd.env("LUNA_DESKTOP_MOCK", "1");
@@ -328,14 +331,17 @@ fn secret_shaped_values_are_redacted_under_innocent_keys() {
 }
 
 fn mcp_call(home: &std::path::Path, requests: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_luna-desktop"))
-        .env("LUNA_DESKTOP_HOME", home)
-        .env("LUNA_DESKTOP_MOCK", "1")
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn mcp");
+    let mut child = Command::new(
+        std::env::var("CARGO_BIN_EXE_luna-desktop")
+            .expect("Cargo exposes the binary path at integration-test runtime"),
+    )
+    .env("LUNA_DESKTOP_HOME", home)
+    .env("LUNA_DESKTOP_MOCK", "1")
+    .arg("mcp")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .expect("spawn mcp");
     let stdin = child.stdin.as_mut().expect("stdin");
     for request in requests {
         writeln!(stdin, "{}", serde_json::to_string(request).expect("json")).expect("write");

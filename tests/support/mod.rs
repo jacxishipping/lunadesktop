@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 /// A private copy of each test file's `run` — the guard needs it
 /// to run `relay stop` without borrowing the test's helper.
 pub fn run_cli(home: &std::path::Path, args: &[&str]) -> (serde_json::Value, i32) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna-desktop"));
+    let binary = std::env::var("CARGO_BIN_EXE_luna-desktop")
+        .expect("Cargo exposes the binary path at integration-test runtime");
+    let mut cmd = Command::new(binary);
     cmd.env("LUNA_DESKTOP_HOME", home);
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("DISPLAY");
